@@ -1,0 +1,52 @@
+import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2"
+
+serve(async (req) => {
+  const payload = await req.json()
+  
+  // 1. Verifica se é uma mensagem recebida
+  if (payload.event !== "messages.upsert") return new Response("OK");
+  
+  const instanceName = payload.instance;
+  const sender = payload.data.key.remoteJid;
+  const text = payload.data.message?.conversation || payload.data.message?.extendedTextMessage?.text;
+
+  if (!text || payload.data.key.fromMe) return new Response("OK");
+
+  // 2. Conecta ao seu banco de dados
+  const supabase = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!)
+
+  // 3. Pega as chaves que você salvou no seu painel Admin
+  const { data: settings } = await supabase.from('global_settings').select('*');
+  const groqKey = settings.find(s => s.setting_key === 'GROQ_API_KEY')?.setting_value;
+  const dApiUrl = settings.find(s => s.setting_key === 'D_API_URL')?.setting_value;
+  const dApiKey = settings.find(s => s.setting_key === 'D_API_KEY')?.setting_value;
+
+  // 4. Pega o treinamento da IA da empresa dona desse WhatsApp
+  const { data: aiConfig } = await supabase.from('ai_settings').select('*, companies!inner(*)').eq('companies.instance_name', instanceName).single();
+
+  // 5. Pergunta para a IA (Groq)
+  const aiRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: { "Authorization": `Bearer ${groqKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "llama3-70b-8192",
+      messages: [
+        { role: "system", content: `Você é ${aiConfig.agent_name}. Treinamento: ${aiConfig.knowledge_base}` },
+        { role: "user", content: text }
+      ]
+    })
+  });
+
+  const aiData = await aiRes.json();
+  const reply = aiData.choices[0].message.content;
+
+  // 6. Manda a resposta de volta para o WhatsApp
+  await fetch(`${dApiUrl}/message/sendText/${instanceName}`, {
+    method: "POST",
+    headers: { "apikey": dApiKey, "Content-Type": "application/json" },
+    body: JSON.stringify({ number: sender.split('@')[0], text: reply })
+  });
+
+  return new Response("OK");
+})
